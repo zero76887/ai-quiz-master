@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+data/quiz_master.db
+.venv/
+.idea/
+.vscode/
