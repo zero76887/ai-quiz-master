@@ -14,6 +14,7 @@ from reports import build_session_report
 PY = "أساسيات Python"
 OOP = "البرمجة كائنية التوجه"
 DS = "هياكل البيانات"
+JS = "أساسيات JavaScript"
 
 
 def play(engine: Database, user_id: int, topic: str, count: int, policy, seed: int = 1):
@@ -42,6 +43,7 @@ class BankTests(unittest.TestCase):
         self.assertEqual(self.db.get_topic_inventory(PY), {1: 90, 2: 30, 3: 30})
         self.assertEqual(self.db.get_topic_inventory(OOP), {1: 14, 2: 8, 3: 8})
         self.assertEqual(self.db.get_topic_inventory(DS), {1: 14, 2: 8, 3: 8})
+        self.assertEqual(self.db.get_topic_inventory(JS), {1: 72, 2: 24, 3: 24})
 
     def test_question_shape(self):
         for q in self.db.get_questions():
