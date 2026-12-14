@@ -71,6 +71,12 @@ class QuizEngine:
             for key in ("id", "topic", "difficulty", "text", "options")
         }
 
+    def start_answer_timer(self) -> None:
+        """Restart response timing, e.g. when a hardware answer window opens."""
+        if self._current is None:
+            raise RuntimeError("No active question.")
+        self._question_started = perf_counter()
+
     def resume(self, session_id: int) -> dict[str, Any] | None:
         """Restore an unfinished session from its persisted answers.
 
