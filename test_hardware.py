@@ -496,6 +496,23 @@ class FirmwareTests(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, self.code)
 
+    def test_next_is_sent_after_all_lcd_drawing(self) -> None:
+        """Slow I2C drawing after NEXT would overflow the 64-byte RX buffer when Q arrives."""
+        start = self.code.index("case SHOW_FEEDBACK:", self.code.index("void loop()"))
+        block = self.code[start:self.code.index("default:", start)]
+        next_at = block.index('sendSimple(F("NEXT"))')
+        self.assertNotIn("clearRows(", block[next_at:])
+        self.assertNotIn("enterState(", block[next_at:])
+        self.assertNotIn("printRow(", block[next_at:])
+
+    def test_late_result_is_still_accepted_after_no_pc_reply(self) -> None:
+        start = self.code.index("static void handleResult")
+        body = self.code[start:self.code.index("static void handleEnd", start)]
+        conditions = [line for line in body.splitlines() if line.strip().startswith("if (") and "return;" in line]
+        self.assertTrue(conditions)
+        self.assertFalse(any("noReplyShown" in line for line in conditions))
+        self.assertIn("noReplyShown = false", body)
+
 
 if __name__ == "__main__":
     unittest.main()

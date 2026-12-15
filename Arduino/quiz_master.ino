@@ -247,8 +247,9 @@ static void handleQuestion(char **f, uint8_t n) {
 }
 
 static void handleResult(char **f, uint8_t n) {
-  if (n != 6 || state != WAIT_RESULT || noReplyShown) return;
+  if (n != 6 || state != WAIT_RESULT) return;
   if (strcmp(f[1], qId) != 0) return;  // stale result for another question
+  noReplyShown = false;  // a slow PC that answers after "No PC reply" is still accepted
   lastCorrect = (f[2][0] == '1');
   int score = atoi(f[3]);
   int answered = atoi(f[4]);
@@ -412,10 +413,14 @@ void loop() {
       break;
     case SHOW_FEEDBACK:
       if (elapsed >= FEEDBACK_MS) {
+        // Draw first, send NEXT last: the PC answers NEXT with Q at once, and
+        // slow LCD writes after NEXT would overflow the 64-byte serial RX buffer.
         outputsOff();
-        sendSimple(F("NEXT"));
-        enterState(IDLE);
+        state = IDLE;
+        phaseStart = millis();
+        lastOffset = -1;
         clearRows("Next question...", "");
+        sendSimple(F("NEXT"));
       }
       break;
     default:
