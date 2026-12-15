@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import random
 import sys
+import tempfile
 import time
 import unittest
 from unittest import mock
 
 import hardware_protocol as hp
+import hardware_controller as hc
 import quiz_engine
 import serial_manager as sm
 from database import Database
@@ -207,6 +212,239 @@ class SerialManagerTests(unittest.TestCase):
                 link.open()
             with self.assertRaisesRegex(sm.SerialLinkError, "pip install pyserial"):
                 sm.list_ports()
+
+
+def _q(qid: str, topic: str, difficulty: int, text: str, options: list[str], correct: int) -> dict:
+    return {"id": qid, "subject_group": "G", "topic": topic, "difficulty": difficulty, "text": text,
+            "options": options, "correct_index": correct, "explanation": "because"}
+
+
+TOPIC = "Test Topic"
+ARABIC_TOPIC = "\u0645\u0648\u0636\u0648\u0639"
+
+
+def make_database(extra: list[dict] | None = None) -> Database:
+    bank = [
+        _q("t-e-1", TOPIC, 1, "What is 1 + 1?", ["2", "3", "4", "5"], 0),
+        _q("t-m-1", TOPIC, 2, "What is 2 * 3?", ["5", "6", "7", "8"], 1),
+        _q("t-h-1", TOPIC, 3, "Pipe | and  spaces\ttab", ["a|b", "c", "d", "e"], 2),
+        _q("ar-1", ARABIC_TOPIC, 1, "\u0645\u0627 \u0647\u0648\u061f", ["1", "2", "3", "4"], 0),
+    ] + (extra or [])
+    handle = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8")
+    json.dump(bank, handle)
+    handle.close()
+    return Database(":memory:", questions_path=handle.name)
+
+
+class FakeArduino:
+    """Scripted device: answers[i] is the button (0-3) for question i, or None for a timeout."""
+
+    def __init__(self, answers, inject=None, noise=None, disconnect_after=None) -> None:
+        self.answers = list(answers)
+        self.inject = list(inject or [])
+        self.queue: list[str] = list(noise or [])
+        self.sent: list[str] = []
+        self.disconnect_after = disconnect_after
+        self.opened = 0
+        self.closed = 0
+        self.asked = 0
+
+    def open(self) -> None:
+        self.opened += 1
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def send_line(self, line: str) -> None:
+        if self.disconnect_after is not None and len(self.sent) >= self.disconnect_after:
+            raise sm.SerialLinkError("unplugged")
+        self.sent.append(line)
+        parts = line.split("|")
+        if parts[0] == "Q":
+            qid = parts[1]
+            answer = self.answers[self.asked]
+            self.asked += 1
+            self.queue.append(f"ANSWER_READY|{qid}")
+            self.queue.append(f"ANSWER|{qid}|{answer}" if answer is not None else f"TIMEOUT|{qid}")
+            self.queue.extend(text.format(id=qid) for text in self.inject)
+        elif parts[0] == "RESULT":
+            self.queue.append(f"NEXT|{parts[1]}")
+
+    def read_line(self, timeout: float):
+        if self.disconnect_after is not None and len(self.sent) >= self.disconnect_after:
+            raise sm.SerialLinkError("unplugged")
+        return self.queue.pop(0) if self.queue else None
+
+
+def correct_of(database: Database, qid: str) -> int:
+    return next(q["correct_index"] for q in database.get_questions(TOPIC) if q["id"] == qid)
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.database = make_database()
+        self.user = self.database.create_user("Fady")["id"]
+        self.engine = QuizEngine(self.database, random.Random(1))
+
+    def run_quiz(self, device, count=3, **kwargs):
+        return hc.run_quiz(device, self.database, self.engine, self.user, TOPIC, count,
+                           log=lambda _m: None, device_timeout_s=0.05, **kwargs)
+
+    def attempts(self):
+        return self.database.get_attempts(self.user, session_id=self.engine.session_id)
+
+    def test_full_quiz_correct_and_wrong_scores_and_saves(self) -> None:
+        class Smart(FakeArduino):
+            # answers right, wrong, right regardless of which question the engine picks
+            def send_line(inner, line):
+                if line.startswith("Q|"):
+                    qid = line.split("|")[1]
+                    right = correct_of(self.database, qid)
+                    inner.answers = [right if inner.asked != 1 else (right + 1) % 4] * 3
+                FakeArduino.send_line(inner, line)
+
+        device = Smart([0, 0, 0])
+        self.assertEqual(self.run_quiz(device), (2, 3))
+        self.assertEqual(len(self.attempts()), 3)
+        self.assertEqual(device.sent[-1], "END|2|3")
+        self.assertIsNotNone(self.database.get_session(self.engine.session_id)["finished_at"])
+
+    def test_answer_index_maps_a_to_d(self) -> None:
+        self.run_quiz(FakeArduino([3, 3, 3]))
+        self.assertEqual([a["selected_index"] for a in self.attempts()], [3, 3, 3])
+
+    def test_timeout_saved_as_wrong_answer(self) -> None:
+        device = FakeArduino([None, None, None])
+        self.assertEqual(self.run_quiz(device), (0, 3))
+        self.assertTrue(all(a["is_correct"] == 0 for a in self.attempts()))
+        results = [line for line in device.sent if line.startswith("RESULT|")]
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all(line.split("|")[2] == "0" for line in results))
+
+    def test_stale_and_duplicate_answers_ignored(self) -> None:
+        device = FakeArduino([0, 0, 0], inject=["ANSWER|old|0", "ANSWER|{id}|1", "TIMEOUT|{id}"])
+        self.assertEqual(self.run_quiz(device)[1], 3)
+        attempts = self.attempts()
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual([a["selected_index"] for a in attempts], [0, 0, 0])
+
+    def test_garbage_lines_ignored(self) -> None:
+        device = FakeArduino([0, 1, 2], noise=["\ufffd\ufffd", "", "ANSWER|", "READY", "ANSWER|x|9", "Q|junk"])
+        self.assertEqual(self.run_quiz(device)[1], 3)
+        self.assertEqual(len(self.attempts()), 3)
+
+    def test_answer_timer_starts_on_answer_ready(self) -> None:
+        events: list[str] = []
+        device = FakeArduino([0, 0, 0])
+        original_send, original_submit = device.send_line, self.engine.submit
+        original_timer = self.engine.start_answer_timer
+
+        def send(line: str) -> None:
+            events.append(line.split("|")[0])
+            original_send(line)
+
+        def timer() -> None:
+            events.append("TIMER")
+            original_timer()
+
+        def submit(index: int):
+            events.append("SUBMIT")
+            return original_submit(index)
+
+        device.send_line = send
+        with mock.patch.object(self.engine, "start_answer_timer", timer), \
+                mock.patch.object(self.engine, "submit", submit):
+            self.run_quiz(device)
+        self.assertEqual(events.count("TIMER"), 3)
+        for first, second in zip(events, events[1:]):
+            if first == "Q":
+                self.assertEqual(second, "TIMER")
+            if first == "TIMER":
+                self.assertEqual(second, "SUBMIT")
+
+    def test_disconnect_midquiz_leaves_session_unfinished(self) -> None:
+        device = FakeArduino([0, 0, 0], disconnect_after=3)
+        with self.assertRaises(sm.SerialLinkError):
+            self.run_quiz(device)
+        self.assertIsNone(self.database.get_session(self.engine.session_id)["finished_at"])
+
+    def test_silent_device_raises_link_error(self) -> None:
+        class Mute(FakeArduino):
+            def send_line(inner, line):
+                inner.sent.append(line)
+
+        with self.assertRaises(sm.SerialLinkError):
+            self.run_quiz(Mute([0]))
+
+
+class CliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.database = make_database()
+        self.database.close = lambda: None  # main() closes it; keep it readable for asserts
+        self.device = FakeArduino([0, 0, 0])
+
+    def call(self, *argv: str, device=None, open_error=None):
+        device = device or self.device
+
+        def factory(port, baud=9600, ready_timeout=10.0, **_k):
+            device.port = port
+            if open_error:
+                device.open = lambda: (_ for _ in ()).throw(open_error)
+            return device
+
+        out = io.StringIO()
+        with mock.patch.object(hc, "Database", lambda *a, **k: self.database), \
+                mock.patch.object(hc, "SerialManager", factory), \
+                contextlib.redirect_stdout(out):
+            code = hc.main(list(argv))
+        return code, out.getvalue()
+
+    def test_main_runs_quiz_and_closes_port(self) -> None:
+        code, _out = self.call("--port", "COM9", "--user", "Fady", "--topic", TOPIC, "--count", "3")
+        self.assertEqual(code, hc.EXIT_OK)
+        self.assertEqual(self.device.port, "COM9")
+        self.assertEqual(self.device.closed, 1)
+        self.assertTrue(self.device.sent[-1].startswith("END|"))
+
+    def test_main_preflight_refuses_arabic_topic_and_lists_ids(self) -> None:
+        code, out = self.call("--port", "COM9", "--user", "Fady", "--topic", ARABIC_TOPIC)
+        self.assertEqual(code, hc.EXIT_PREFLIGHT)
+        self.assertIn("ar-1", out)
+        self.assertEqual(self.device.sent, [])
+        self.assertEqual(self.device.opened, 0)
+
+    def test_main_unknown_topic_lists_valid_topics(self) -> None:
+        code, out = self.call("--port", "COM9", "--user", "Fady", "--topic", "nope")
+        self.assertEqual(code, hc.EXIT_USAGE)
+        self.assertIn(TOPIC, out)
+        self.assertEqual(self.device.opened, 0)
+
+    def test_main_creates_missing_user_and_reuses_existing(self) -> None:
+        self.call("--port", "P", "--user", "Newbie", "--topic", TOPIC, "--count", "3")
+        self.assertEqual([u["name"] for u in self.database.list_users()], ["Newbie"])
+        self.device = FakeArduino([0, 0, 0])
+        _code, out = self.call("--port", "P", "--user", "newbie", "--topic", TOPIC, "--count", "3")
+        self.assertEqual(len(self.database.list_users()), 1)
+        self.assertNotIn("Created", out)
+
+    def test_main_returns_link_exit_code_on_ready_timeout(self) -> None:
+        code, _out = self.call("--port", "P", "--user", "Fady", "--topic", TOPIC,
+                               open_error=sm.SerialLinkError("no READY"))
+        self.assertEqual(code, hc.EXIT_LINK)
+        self.assertEqual(self.device.closed, 1)
+        self.assertEqual(self.database.list_open_sessions(1) if self.database.list_users() else [], [])
+
+    def test_main_disconnect_returns_link_code_and_keeps_session_open(self) -> None:
+        device = FakeArduino([0, 0, 0], disconnect_after=3)
+        code, _out = self.call("--port", "P", "--user", "Fady", "--topic", TOPIC, "--count", "3", device=device)
+        self.assertEqual(code, hc.EXIT_LINK)
+        self.assertEqual(device.closed, 1)
+        user = self.database.list_users()[0]["id"]
+        self.assertEqual(len(self.database.list_open_sessions(user)), 1)
+
+    def test_main_usage_errors(self) -> None:
+        self.assertEqual(self.call("--user", "Fady", "--topic", TOPIC)[0], hc.EXIT_USAGE)
+        self.assertEqual(self.call("--port", "P", "--user", "Fady", "--topic", TOPIC, "--count", "0")[0], hc.EXIT_USAGE)
 
 
 if __name__ == "__main__":
