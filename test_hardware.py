@@ -6,8 +6,10 @@ import contextlib
 import io
 import json
 import random
+import re
 import sys
 import tempfile
+from pathlib import Path
 import time
 import unittest
 from unittest import mock
@@ -445,6 +447,54 @@ class CliTests(unittest.TestCase):
     def test_main_usage_errors(self) -> None:
         self.assertEqual(self.call("--user", "Fady", "--topic", TOPIC)[0], hc.EXIT_USAGE)
         self.assertEqual(self.call("--port", "P", "--user", "Fady", "--topic", TOPIC, "--count", "0")[0], hc.EXIT_USAGE)
+
+
+SKETCH = Path(__file__).resolve().parent / "Arduino" / "quiz_master.ino"
+
+
+class FirmwareTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.code = SKETCH.read_text(encoding="utf-8") if SKETCH.exists() else ""
+
+    def setUp(self) -> None:
+        if not self.code:
+            self.fail(f"sketch missing: {SKETCH}")
+
+    def define(self, name: str) -> str:
+        match = re.search(rf"^\s*#define\s+{name}\s+(\S+)", self.code, re.M)
+        self.assertIsNotNone(match, f"#define {name} not found")
+        return match.group(1)
+
+    def test_firmware_constants_match_python(self) -> None:
+        for name in ("QUESTION_PHASE_MS", "OPTION_PHASE_MS", "ANSWER_WINDOW_MS", "FEEDBACK_MS",
+                     "SCROLL_STEP_MS", "LINE_MAX_BYTES"):
+            with self.subTest(name=name):
+                value = int(re.match(r"\d+", self.define(name)).group(0))
+                self.assertEqual(value, getattr(hp, name))
+
+    def test_firmware_pins_and_baud(self) -> None:
+        pins = {"BTN_A_PIN": "2", "BTN_B_PIN": "3", "BTN_C_PIN": "4", "BTN_D_PIN": "5",
+                "LED_GREEN_PIN": "8", "LED_RED_PIN": "9", "BUZZER_PIN": "10"}
+        for name, pin in pins.items():
+            with self.subTest(name=name):
+                self.assertEqual(self.define(name), pin)
+        self.assertIn("Serial.begin(9600)", self.code)
+        self.assertIn("INPUT_PULLUP", self.code)
+        self.assertEqual(self.define("DEBOUNCE_MS"), "25")
+
+    def test_firmware_has_no_long_delay(self) -> None:
+        for argument in re.findall(r"\bdelay\s*\(\s*(\d+)", self.code):
+            self.assertLessEqual(int(argument), 50)
+        self.assertNotRegex(self.code, r"\bdelay\s*\(\s*[A-Za-z_]")
+
+    def test_firmware_uses_fixed_buffers_and_states(self) -> None:
+        self.assertNotRegex(self.code, r"\bString\b")
+        for token in ("IDLE", "SHOW_QUESTION", "SHOW_OPTION_A", "SHOW_OPTION_D", "WAIT_ANSWER",
+                      "WAIT_RESULT", "SHOW_FEEDBACK", "SHOW_FINAL", "0x27", "0x3F", "No PC reply",
+                      "Option ", "READY", "ANSWER_READY", "TIMEOUT", "NEXT", "LiquidCrystal_I2C"):
+            with self.subTest(token=token):
+                self.assertIn(token, self.code)
 
 
 if __name__ == "__main__":
