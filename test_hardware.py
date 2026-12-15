@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import random
+import sys
+import time
 import unittest
 from unittest import mock
 
 import hardware_protocol as hp
 import quiz_engine
+import serial_manager as sm
 from database import Database
 from quiz_engine import QuizEngine
 
@@ -93,6 +96,117 @@ class ProtocolTests(unittest.TestCase):
     def test_line_fits_buffer(self) -> None:
         question = {"id": "i" * 16, "text": "x" * 54, "options": ["y" * 34] * 4}
         self.assertLessEqual(len(hp.format_question(question).encode("ascii")) + 1, hp.LINE_MAX_BYTES)
+
+
+class FakeSerial:
+    """Byte-queue stand-in for serial.Serial (no pyserial needed)."""
+
+    def __init__(self, incoming: bytes = b"") -> None:
+        self.rx = bytearray(incoming)
+        self.written: list[bytes] = []
+        self.closed = 0
+        self.fail = False
+
+    def readline(self) -> bytes:
+        if self.fail:
+            raise OSError("device disconnected")
+        index = self.rx.find(b"\n")
+        if index < 0:
+            time.sleep(0.01)
+            data, self.rx = bytes(self.rx), bytearray()
+            return data
+        data = bytes(self.rx[: index + 1])
+        del self.rx[: index + 1]
+        return data
+
+    def write(self, data: bytes) -> int:
+        if self.fail:
+            raise OSError("device disconnected")
+        self.written.append(data)
+        return len(data)
+
+    def reset_input_buffer(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+def make_link(fake: FakeSerial, ready_timeout: float = 1.0) -> sm.SerialManager:
+    return sm.SerialManager("COM_TEST", ready_timeout=ready_timeout, serial_factory=lambda *a, **k: fake)
+
+
+class SerialManagerTests(unittest.TestCase):
+    def test_open_waits_for_ready_ignoring_noise(self) -> None:
+        link = make_link(FakeSerial(b"\xff\xfegarbage\nREADY\n"))
+        link.open()
+        link.close()
+
+    def test_open_times_out_without_ready(self) -> None:
+        link = make_link(FakeSerial(b"noise\n"), ready_timeout=0.2)
+        with self.assertRaises(sm.SerialLinkError):
+            link.open()
+
+    def test_read_line_returns_none_on_timeout(self) -> None:
+        link = make_link(FakeSerial(b"READY\n"))
+        link.open()
+        self.assertIsNone(link.read_line(0.1))
+
+    def test_read_line_decodes_ascii_and_strips_crlf(self) -> None:
+        fake = FakeSerial(b"READY\n")
+        link = make_link(fake)
+        link.open()
+        fake.rx += b"ANSWER|q1|2\r\n\xff\xfe\n"
+        self.assertEqual(link.read_line(0.5), "ANSWER|q1|2")
+        garbage = link.read_line(0.5)
+        self.assertIsInstance(garbage, str)
+        self.assertIsNone(hp.parse_device_line(garbage))
+
+    def test_read_line_joins_a_half_line_across_reads(self) -> None:
+        fake = FakeSerial(b"READY\n")
+        link = make_link(fake)
+        link.open()
+        fake.rx += b"NEXT|q"
+        self.assertIsNone(link.read_line(0.05))
+        fake.rx += b"1\n"
+        self.assertEqual(link.read_line(0.5), "NEXT|q1")
+
+    def test_send_line_appends_newline_and_rejects_non_ascii(self) -> None:
+        fake = FakeSerial(b"READY\n")
+        link = make_link(fake)
+        link.open()
+        link.send_line("END|1|2")
+        self.assertEqual(fake.written, [b"END|1|2\n"])
+        with self.assertRaises(ValueError):
+            link.send_line("\u0645")
+        self.assertEqual(len(fake.written), 1)
+
+    def test_io_error_becomes_serial_link_error(self) -> None:
+        fake = FakeSerial(b"READY\n")
+        link = make_link(fake)
+        link.open()
+        fake.fail = True
+        with self.assertRaises(sm.SerialLinkError):
+            link.read_line(0.1)
+        with self.assertRaises(sm.SerialLinkError):
+            link.send_line("END|0|0")
+
+    def test_close_is_idempotent(self) -> None:
+        fake = FakeSerial(b"READY\n")
+        link = make_link(fake)
+        link.open()
+        link.close()
+        link.close()
+        self.assertEqual(fake.closed, 1)
+        sm.SerialManager("X", serial_factory=lambda *a, **k: fake).close()
+
+    def test_missing_pyserial_message(self) -> None:
+        link = sm.SerialManager("COM_TEST")
+        with mock.patch.dict(sys.modules, {"serial": None, "serial.tools": None, "serial.tools.list_ports": None}):
+            with self.assertRaisesRegex(sm.SerialLinkError, "pip install pyserial"):
+                link.open()
+            with self.assertRaisesRegex(sm.SerialLinkError, "pip install pyserial"):
+                sm.list_ports()
 
 
 if __name__ == "__main__":
